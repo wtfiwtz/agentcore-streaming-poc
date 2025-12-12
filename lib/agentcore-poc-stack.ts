@@ -2,23 +2,122 @@ import * as cdk from 'aws-cdk-lib/core';
 import { Construct } from 'constructs';
 import * as agentcore from '@aws-cdk/aws-bedrock-agentcore-alpha';
 import * as bedrock from '@aws-cdk/aws-bedrock-alpha';
+import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as ecr from 'aws-cdk-lib/aws-ecr';
+import * as lambda from 'aws-cdk-lib/aws-lambda';
+import * as lambdaNodejs from 'aws-cdk-lib/aws-lambda-nodejs';
+import * as iam from 'aws-cdk-lib/aws-iam';
+import * as logs from 'aws-cdk-lib/aws-logs';
 
 export class AgentcorePocStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
     super(scope, id, props);
 
     // ============================================
-    // 1. Create ECR Repository for Agent Runtime
+    // 1. Create VPC for Private Network
+    // ============================================
+    const vpc = new ec2.Vpc(this, 'AgentCoreVpc', {
+      vpcName: 'agentcore-vpc',
+      maxAzs: 2,
+      natGateways: 1, // Keep costs down, use 2+ for production
+      subnetConfiguration: [
+        {
+          name: 'Public',
+          subnetType: ec2.SubnetType.PUBLIC,
+          cidrMask: 24,
+        },
+        {
+          name: 'Private',
+          subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS,
+          cidrMask: 24,
+        },
+        {
+          name: 'Isolated',
+          subnetType: ec2.SubnetType.PRIVATE_ISOLATED,
+          cidrMask: 24,
+        },
+      ],
+    });
+
+    // ============================================
+    // 2. Create VPC Endpoints for AWS Services
+    // ============================================
+    
+    // VPC Endpoint for Bedrock Runtime (for model invocations)
+    const bedrockRuntimeEndpoint = vpc.addInterfaceEndpoint('BedrockRuntimeEndpoint', {
+      service: ec2.InterfaceVpcEndpointAwsService.BEDROCK_RUNTIME,
+      privateDnsEnabled: true,
+      subnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+    });
+
+    // VPC Endpoint for Bedrock Agent Runtime (for agent operations)
+    const bedrockAgentRuntimeEndpoint = vpc.addInterfaceEndpoint('BedrockAgentRuntimeEndpoint', {
+      service: ec2.InterfaceVpcEndpointAwsService.BEDROCK_AGENT_RUNTIME,
+      privateDnsEnabled: true,
+      subnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+    });
+
+    // ECR VPC Endpoints (for pulling container images)
+    const ecrApiEndpoint = vpc.addInterfaceEndpoint('EcrApiEndpoint', {
+      service: ec2.InterfaceVpcEndpointAwsService.ECR,
+      privateDnsEnabled: true,
+      subnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+    });
+
+    const ecrDkrEndpoint = vpc.addInterfaceEndpoint('EcrDkrEndpoint', {
+      service: ec2.InterfaceVpcEndpointAwsService.ECR_DOCKER,
+      privateDnsEnabled: true,
+      subnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+    });
+
+    // S3 Gateway Endpoint (for ECR layers and logs)
+    const s3Endpoint = vpc.addGatewayEndpoint('S3Endpoint', {
+      service: ec2.GatewayVpcEndpointAwsService.S3,
+      subnets: [{ subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS }],
+    });
+
+    // CloudWatch Logs Endpoint
+    vpc.addInterfaceEndpoint('CloudWatchLogsEndpoint', {
+      service: ec2.InterfaceVpcEndpointAwsService.CLOUDWATCH_LOGS,
+      privateDnsEnabled: true,
+      subnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+    });
+
+    // ============================================
+    // 3. Security Groups
+    // ============================================
+    
+    // Security group for the agent runtime
+    const runtimeSecurityGroup = new ec2.SecurityGroup(this, 'RuntimeSecurityGroup', {
+      vpc,
+      description: 'Security group for AgentCore Runtime',
+      allowAllOutbound: true,
+    });
+
+    // Security group for the Lambda function
+    const lambdaSecurityGroup = new ec2.SecurityGroup(this, 'LambdaSecurityGroup', {
+      vpc,
+      description: 'Security group for Lambda invoking AgentCore',
+      allowAllOutbound: true,
+    });
+
+    // Allow Lambda to communicate with VPC endpoints
+    lambdaSecurityGroup.addEgressRule(
+      ec2.Peer.ipv4(vpc.vpcCidrBlock),
+      ec2.Port.tcp(443),
+      'Allow HTTPS to VPC endpoints'
+    );
+
+    // ============================================
+    // 4. Create ECR Repository for Agent Runtime
     // ============================================
     const agentRepository = new ecr.Repository(this, 'AgentRepository', {
       repositoryName: 'typescript-agent-runtime',
-      removalPolicy: cdk.RemovalPolicy.DESTROY, // Be careful in production!
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
       emptyOnDelete: true,
       imageScanOnPush: true,
     });
 
-    // Output the repository URI for easy reference
     new cdk.CfnOutput(this, 'AgentRepositoryUri', {
       value: agentRepository.repositoryUri,
       description: 'ECR Repository URI for the TypeScript agent',
@@ -26,18 +125,15 @@ export class AgentcorePocStack extends cdk.Stack {
     });
 
     // ============================================
-    // 2. Create Memory for Agent Conversations
+    // 5. Create Memory for Agent Conversations
     // ============================================
     const agentMemory = new agentcore.Memory(this, 'AgentMemory', {
       memoryName: 'typescript_agent_memory',
       description: 'Memory storage for TypeScript agent conversations and context',
       expirationDuration: cdk.Duration.days(90),
       memoryStrategies: [
-        // Use built-in summarization strategy
         agentcore.MemoryStrategy.usingBuiltInSummarization(),
-        // Use semantic memory for better context retrieval
         agentcore.MemoryStrategy.usingBuiltInSemantic(),
-        // Track user preferences
         agentcore.MemoryStrategy.usingUserPreference({
           name: 'UserPreferences',
           namespaces: ['/agent/users/{actorId}/preferences'],
@@ -51,11 +147,15 @@ export class AgentcorePocStack extends cdk.Stack {
     });
 
     // ============================================
-    // 3. Create Code Interpreter (Custom Tool)
+    // 6. Create Code Interpreter in VPC
     // ============================================
     const codeInterpreter = new agentcore.CodeInterpreterCustom(this, 'CodeInterpreter', {
       codeInterpreterCustomName: 'typescript_code_interpreter',
       description: 'Code interpreter for executing Python code snippets',
+      networkConfiguration: agentcore.CodeInterpreterNetworkConfiguration.usingVpc(this, {
+        vpc,
+        vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+      }),
     });
 
     new cdk.CfnOutput(this, 'CodeInterpreterArn', {
@@ -64,11 +164,15 @@ export class AgentcorePocStack extends cdk.Stack {
     });
 
     // ============================================
-    // 4. Create Browser Tool
+    // 7. Create Browser Tool in VPC
     // ============================================
     const browserTool = new agentcore.BrowserCustom(this, 'BrowserTool', {
       browserCustomName: 'typescript_browser_tool',
       description: 'Browser tool for web interactions',
+      networkConfiguration: agentcore.BrowserNetworkConfiguration.usingVpc(this, {
+        vpc,
+        vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+      }),
     });
 
     new cdk.CfnOutput(this, 'BrowserArn', {
@@ -77,30 +181,29 @@ export class AgentcorePocStack extends cdk.Stack {
     });
 
     // ============================================
-    // 5. Create Agent Runtime
+    // 8. Create Agent Runtime in VPC
     // ============================================
-    // Note: You need to build and push the Docker image to ECR first
-    // Run these commands after deploying:
-    // 1. aws ecr get-login-password --region <region> | docker login --username AWS --password-stdin <account-id>.dkr.ecr.<region>.amazonaws.com
-    // 2. cd agent-runtime
-    // 3. docker build -t typescript-agent-runtime .
-    // 4. docker tag typescript-agent-runtime:latest <repository-uri>:latest
-    // 5. docker push <repository-uri>:latest
-
     const runtime = new agentcore.Runtime(this, 'AgentRuntime', {
       runtimeName: 'typescript_agent_runtime',
-      description: 'TypeScript-based agent runtime for Bedrock AgentCore',
+      description: 'TypeScript-based agent runtime in VPC for secure access',
       agentRuntimeArtifact: agentcore.AgentRuntimeArtifact.fromEcrRepository(
         agentRepository,
         'latest'
       ),
-      networkConfiguration: agentcore.RuntimeNetworkConfiguration.usingPublicNetwork(),
+      networkConfiguration: agentcore.RuntimeNetworkConfiguration.usingVpc(this, {
+        vpc,
+        vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+        securityGroups: [runtimeSecurityGroup],
+      }),
     });
 
-    // Grant the runtime permission to invoke Bedrock models
-    // The grantInvoke method grants the runtime's execution role permission to invoke models
+    // Grant runtime permission to invoke Bedrock models
     bedrock.BedrockFoundationModel.ANTHROPIC_CLAUDE_3_5_SONNET_V2_0.grantInvoke(runtime);
     bedrock.BedrockFoundationModel.ANTHROPIC_CLAUDE_3_5_HAIKU_V1_0.grantInvoke(runtime);
+
+    // Grant runtime access to memory
+    agentMemory.grantRead(runtime);
+    agentMemory.grantWrite(runtime);
 
     new cdk.CfnOutput(this, 'RuntimeArn', {
       value: runtime.agentRuntimeArn,
@@ -118,12 +221,11 @@ export class AgentcorePocStack extends cdk.Stack {
     });
 
     // ============================================
-    // 6. Create Gateway for External Integrations
+    // 9. Create Gateway for External Integrations
     // ============================================
     const gateway = new agentcore.Gateway(this, 'AgentGateway', {
       gatewayName: 'typescript-agent-gateway',
       description: 'Gateway for external tool integrations',
-      // Gateway uses default MCP protocol configuration
     });
 
     new cdk.CfnOutput(this, 'GatewayArn', {
@@ -137,27 +239,111 @@ export class AgentcorePocStack extends cdk.Stack {
     });
 
     // ============================================
-    // 7. Output Important Information
+    // 10. Create Lambda Function to Invoke Agent
+    // ============================================
+    const agentInvokerLambda = new lambdaNodejs.NodejsFunction(this, 'AgentInvokerLambda', {
+      functionName: 'agentcore-invoker',
+      description: 'Lambda function to invoke AgentCore runtime via VPC',
+      runtime: lambda.Runtime.NODEJS_20_X,
+      handler: 'handler',
+      entry: 'lambda/agent-invoker/index.ts',
+      timeout: cdk.Duration.seconds(30),
+      memorySize: 512,
+      vpc,
+      vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+      securityGroups: [lambdaSecurityGroup],
+      environment: {
+        RUNTIME_ID: runtime.agentRuntimeId,
+        RUNTIME_ENDPOINT_NAME: 'DEFAULT',
+        AWS_REGION: cdk.Stack.of(this).region,
+        MEMORY_ARN: agentMemory.memoryArn,
+      },
+      bundling: {
+        minify: true,
+        sourceMap: true,
+        externalModules: [
+          '@aws-sdk/client-bedrock-agentcore',
+          '@aws-sdk/client-bedrock-runtime',
+        ],
+      },
+      logRetention: logs.RetentionDays.ONE_WEEK,
+    });
+
+    // Grant Lambda permission to invoke the runtime
+    runtime.grantInvoke(agentInvokerLambda);
+
+    // Grant Lambda permission to use memory
+    agentMemory.grantRead(agentInvokerLambda);
+    agentMemory.grantWrite(agentInvokerLambda);
+
+    // Grant Lambda permission to invoke Bedrock Agent Runtime through VPC endpoint
+    agentInvokerLambda.addToRolePolicy(new iam.PolicyStatement({
+      actions: [
+        'bedrock-agentcore:InvokeRuntime',
+        'bedrock-agentcore:GetRuntime',
+      ],
+      resources: [runtime.agentRuntimeArn],
+    }));
+
+    new cdk.CfnOutput(this, 'LambdaFunctionName', {
+      value: agentInvokerLambda.functionName,
+      description: 'Name of the Lambda function that invokes the agent',
+    });
+
+    new cdk.CfnOutput(this, 'LambdaFunctionArn', {
+      value: agentInvokerLambda.functionArn,
+      description: 'ARN of the Lambda function',
+    });
+
+    // ============================================
+    // 11. VPC and Networking Outputs
+    // ============================================
+    new cdk.CfnOutput(this, 'VpcId', {
+      value: vpc.vpcId,
+      description: 'VPC ID',
+      exportName: 'AgentCoreVpcId',
+    });
+
+    new cdk.CfnOutput(this, 'VpcCidr', {
+      value: vpc.vpcCidrBlock,
+      description: 'VPC CIDR Block',
+    });
+
+    new cdk.CfnOutput(this, 'BedrockRuntimeVpcEndpointId', {
+      value: bedrockRuntimeEndpoint.vpcEndpointId,
+      description: 'Bedrock Runtime VPC Endpoint ID',
+    });
+
+    new cdk.CfnOutput(this, 'BedrockAgentRuntimeVpcEndpointId', {
+      value: bedrockAgentRuntimeEndpoint.vpcEndpointId,
+      description: 'Bedrock Agent Runtime VPC Endpoint ID',
+    });
+
+    // ============================================
+    // 12. Deployment Instructions
     // ============================================
     new cdk.CfnOutput(this, 'DeploymentInstructions', {
       value: [
-        'To deploy the agent runtime:',
+        'VPC-based deployment:',
         '1. Build and push Docker image to ECR',
         `   aws ecr get-login-password --region ${cdk.Stack.of(this).region} | docker login --username AWS --password-stdin ${agentRepository.repositoryUri}`,
         '   cd agent-runtime && docker build -t typescript-agent-runtime .',
         `   docker tag typescript-agent-runtime:latest ${agentRepository.repositoryUri}:latest`,
         `   docker push ${agentRepository.repositoryUri}:latest`,
-        '2. Update the runtime to use the new image',
-        '3. Test your agent using the runtime endpoint',
+        '2. Update stack: cdk deploy',
+        '3. Test via Lambda:',
+        `   aws lambda invoke --function-name ${agentInvokerLambda.functionName} --payload '{"message":"Hello"}' response.json`,
+        '4. All traffic stays within VPC via VPC endpoints',
       ].join('\n'),
-      description: 'Instructions to deploy the agent',
+      description: 'VPC deployment instructions',
     });
 
     // ============================================
-    // 8. Tags for Resource Organization
+    // 13. Tags for Resource Organization
     // ============================================
     cdk.Tags.of(this).add('Project', 'AgentCore-POC');
     cdk.Tags.of(this).add('Environment', 'Development');
     cdk.Tags.of(this).add('ManagedBy', 'CDK');
+    cdk.Tags.of(this).add('NetworkType', 'VPC-Private');
   }
 }
