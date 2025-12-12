@@ -1,3 +1,12 @@
+# Different options
+
+See the different git repo branches for various options:
+1. [Lambda-only](https://github.com/wtfiwtz/agentcore-streaming-poc/tree/lambda-only)
+2. [API gateway with lambda (for POC)](https://github.com/wtfiwtz/agentcore-streaming-poc/tree/api-gateway-and-lambda)
+3. [API gateway with NLB and Fargate](https://github.com/wtfiwtz/agentcore-streaming-poc/tree/with-fargate)
+4. [API gateway with NLB (re-write host header at API gateway)](https://github.com/wtfiwtz/agentcore-streaming-poc/tree/with-nlb)
+5. [API gateway with ALB (re-write host header at ALB)]( https://github.com/wtfiwtz/agentcore-streaming-poc/tree/with-alb)
+
 # Bedrock AgentCore POC - TypeScript Agent with Dual API Gateway Integration
 
 This project demonstrates AWS Bedrock AgentCore with **two parallel API Gateway implementations** for response streaming:
