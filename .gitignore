@@ -1,8 +1,39 @@
+# CDK TypeScript project outputs
 *.js
-!jest.config.js
 *.d.ts
 node_modules
 
 # CDK asset staging directory
 .cdk.staging
 cdk.out
+
+# Build outputs
+dist/
+build/
+
+# Agent runtime
+agent-runtime/node_modules/
+agent-runtime/dist/
+
+# Examples
+examples/node_modules/
+examples/dist/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+npm-debug.log*
+
+# Environment
+.env
+.env.local
