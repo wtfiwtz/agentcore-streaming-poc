@@ -362,63 +362,37 @@ export class AgentcorePocStack extends cdk.Stack {
     agentInvokerLambda.grantInvoke(new iam.ServicePrincipal('apigateway.amazonaws.com'));
 
     // ============================================
-    // 12. Create NLB pointing to Bedrock AgentCore VPC Endpoint (HTTP_PROXY Alternative)
+    // 12. Create Private ALB with VPC Link v2 (Direct Integration - November 2025)
     // ============================================
     
-    // Create security group for NLB targets (VPC endpoint IPs)
-    const nlbSecurityGroup = new ec2.SecurityGroup(this, 'NlbSecurityGroup', {
+    // Reference: https://aws.amazon.com/blogs/compute/build-scalable-rest-apis-using-amazon-api-gateway-private-integration-with-application-load-balancer/
+    // As of November 21, 2025, API Gateway REST APIs support direct private integration with ALBs
+    // using VPC Link v2, eliminating the need for an intermediate NLB
+    
+    // Create security group for private ALB
+    const albSecurityGroup = new ec2.SecurityGroup(this, 'AlbSecurityGroup', {
       vpc,
-      description: 'Security group for NLB to access Bedrock AgentCore VPC endpoint',
+      description: 'Security group for private ALB to access Bedrock AgentCore VPC endpoint',
       allowAllOutbound: true,
     });
 
-    // Allow HTTPS traffic to Bedrock AgentCore VPC endpoint
+    // Allow HTTPS traffic to Bedrock AgentCore VPC endpoint from ALB
     bedrockAgentRuntimeEndpoint.connections.allowFrom(
-      nlbSecurityGroup,
+      albSecurityGroup,
       ec2.Port.tcp(443),
-      'Allow NLB to access Bedrock AgentCore VPC endpoint'
+      'Allow ALB to access Bedrock AgentCore VPC endpoint'
     );
 
-    // Create Network Load Balancer (private, internal)
-    const nlb = new elbv2.NetworkLoadBalancer(this, 'AgentCoreNlb', {
+    // Create private Application Load Balancer (internal)
+    const alb = new elbv2.ApplicationLoadBalancer(this, 'AgentCoreAlb', {
       vpc,
-      internetFacing: false, // Private NLB
-      loadBalancerName: 'agentcore-nlb',
+      internetFacing: false, // Private ALB
+      loadBalancerName: 'agentcore-private-alb',
       vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
-      crossZoneEnabled: true,
+      securityGroup: albSecurityGroup,
     });
 
-    // Get VPC endpoint IP addresses
-    // Note: VPC endpoints typically have one IP per AZ
-    // We'll create an IP target group pointing to the VPC endpoint
-    const nlbTargetGroup = new elbv2.NetworkTargetGroup(this, 'BedrockVpcEndpointTargets', {
-      vpc,
-      port: 443,
-      protocol: elbv2.Protocol.TCP,
-      targetType: elbv2.TargetType.IP,
-      healthCheck: {
-        enabled: true,
-        protocol: elbv2.Protocol.HTTPS,
-        port: '443',
-        interval: cdk.Duration.seconds(30),
-      },
-      deregistrationDelay: cdk.Duration.seconds(30),
-    });
-
-    // Add VPC endpoint IP addresses as targets
-    // Note: We'll use a custom resource to dynamically get the IPs
-    // For now, we'll use the VPC endpoint's DNS which resolves to IPs
-    const vpcEndpointDnsName = `bedrock-agent-runtime.${cdk.Stack.of(this).region}.amazonaws.com`;
-    
-    // Add NLB listener
-    const nlbListener = nlb.addListener('HttpsListener', {
-      port: 443,
-      protocol: elbv2.Protocol.TCP,
-      defaultTargetGroups: [nlbTargetGroup],
-    });
-
-    // Create custom resource to get VPC endpoint IPs and add them as targets
-    // This is necessary because VPC endpoint IPs are dynamic
+    // Get VPC endpoint IP addresses using Custom Resource
     const getVpcEndpointIps = new cdk.CustomResource(this, 'GetVpcEndpointIps', {
       serviceToken: new lambda.Function(this, 'VpcEndpointIpResolver', {
         runtime: lambda.Runtime.PYTHON_3_12,
@@ -457,8 +431,9 @@ def handler(event, context):
                     ips.append(private_ip)
         
         response_data = {
-            'IpAddresses': ','.join(ips),
-            'IpList': ips
+            'IpAddresses': ','.join(ips) if ips else '',
+            'IpList': ips,
+            'Count': len(ips)
         }
         
         cfnresponse.send(event, context, cfnresponse.SUCCESS, response_data)
@@ -482,33 +457,119 @@ def handler(event, context):
       },
     });
 
-    // Add VPC endpoint IPs as targets to NLB
-    // Note: This uses a custom resource output which requires the Lambda to complete
-    const vpcEndpointIps = cdk.Fn.split(',', getVpcEndpointIps.getAttString('IpAddresses'));
-    
-    // We'll add the targets using CfnTargetGroup to support dynamic IPs
-    const cfnTargetGroup = nlbTargetGroup.node.defaultChild as elbv2.CfnTargetGroup;
-    cfnTargetGroup.addPropertyOverride('Targets', 
-      cdk.Fn.split(',', getVpcEndpointIps.getAttString('IpAddresses')).map((ip: string, index: number) => ({
-        Id: cdk.Fn.select(index, vpcEndpointIps),
-        Port: 443,
-      }))
-    );
-
-    // Create VPC Link for API Gateway to NLB
-    const vpcLink = new apigateway.VpcLink(this, 'VpcLink', {
-      targets: [nlb],
-      vpcLinkName: 'agentcore-vpc-link',
-      description: 'VPC Link from API Gateway to NLB pointing at Bedrock AgentCore VPC endpoint',
+    // Create IP target group for VPC endpoint IPs
+    const albTargetGroup = new elbv2.ApplicationTargetGroup(this, 'BedrockVpcEndpointTargets', {
+      vpc,
+      port: 443,
+      protocol: elbv2.ApplicationProtocol.HTTPS,
+      targetType: elbv2.TargetType.IP,
+      healthCheck: {
+        enabled: true,
+        protocol: elbv2.Protocol.HTTPS,
+        path: '/',
+        port: '443',
+        interval: cdk.Duration.seconds(30),
+        timeout: cdk.Duration.seconds(10),
+        healthyThresholdCount: 2,
+        unhealthyThresholdCount: 3,
+      },
+      deregistrationDelay: cdk.Duration.seconds(30),
     });
 
+    // Add VPC endpoint IPs as targets
+    const cfnTargetGroup = albTargetGroup.node.defaultChild as elbv2.CfnTargetGroup;
+    const vpcEndpointIps = cdk.Fn.split(',', getVpcEndpointIps.getAttString('IpAddresses'));
+    
+    cfnTargetGroup.addPropertyOverride('Targets', [
+      {
+        Id: cdk.Fn.select(0, vpcEndpointIps),
+        Port: 443,
+        AvailabilityZone: 'all',
+      },
+      {
+        'Fn::If': [
+          {
+            'Fn::Not': [
+              { 'Fn::Equals': [{ 'Fn::Select': [1, vpcEndpointIps] }, ''] }
+            ]
+          },
+          {
+            Id: cdk.Fn.select(1, vpcEndpointIps),
+            Port: 443,
+            AvailabilityZone: 'all',
+          },
+          { Ref: 'AWS::NoValue' }
+        ]
+      },
+    ]);
+
+    // Create HTTP listener (TLS termination happens at VPC endpoint)
+    const albHttpListener = alb.addListener('HttpListener', {
+      port: 80,
+      protocol: elbv2.ApplicationProtocol.HTTP,
+      defaultAction: elbv2.ListenerAction.fixedResponse(404, {
+        contentType: 'text/plain',
+        messageBody: 'Not Found - use specific paths',
+      }),
+    });
+
+    // Add listener rule with host header modification using L1 constructs
+    // This modifies the Host header before forwarding to Bedrock VPC endpoint
+    const bedrockListenerRule = new elbv2.CfnListenerRule(this, 'BedrockProxyRule', {
+      listenerArn: albHttpListener.listenerArn,
+      priority: 1,
+      conditions: [
+        {
+          field: 'path-pattern',
+          values: ['/*'],
+        },
+      ],
+      actions: [
+        {
+          type: 'modify-request-header',
+          order: 1,
+          modifyRequestHeaderConfig: {
+            httpHeaderName: 'Host',
+            httpHeaderValue: `bedrock-agent-runtime.${cdk.Stack.of(this).region}.amazonaws.com`,
+          },
+        } as any, // Type assertion for CloudFormation properties
+        {
+          type: 'forward',
+          order: 2,
+          forwardConfig: {
+            targetGroups: [
+              {
+                targetGroupArn: albTargetGroup.targetGroupArn,
+                weight: 1,
+              },
+            ],
+            targetGroupStickinessConfig: {
+              enabled: false,
+            },
+          },
+        },
+      ],
+    });
+
+    // Create VPC Link v2 for direct ALB integration (No NLB needed!)
+    // This is the new capability announced November 21, 2025
+    // Note: CDK L2 construct doesn't support ALB yet, so we use CfnVpcLink (L1)
+    const cfnVpcLink = new apigateway.CfnVpcLink(this, 'VpcLinkV2', {
+      name: 'agentcore-vpc-link-v2',
+      description: 'VPC Link v2 for direct API Gateway to private ALB integration (November 2025 feature)',
+      targetArns: [alb.loadBalancerArn], // Direct ALB target - no NLB required!
+    });
+
+    // Create a wrapper to use the VPC Link in integrations
+    const vpcLink = apigateway.VpcLink.fromVpcLinkId(this, 'VpcLink', cfnVpcLink.ref);
+
     // ============================================
-    // 13. Create Second REST API with HTTP_PROXY Integration (Direct to Bedrock)
+    // 13. Create REST API with Direct ALB Integration (VPC Link v2 - November 2025)
     // ============================================
     
     const httpProxyApi = new apigateway.RestApi(this, 'AgentCoreHttpProxyApi', {
       restApiName: 'agentcore-http-proxy-api',
-      description: 'REST API Gateway with HTTP_PROXY streaming directly to Bedrock AgentCore via NLB',
+      description: 'REST API Gateway with direct private ALB integration via VPC Link v2 (November 2025 feature)',
       deployOptions: {
         stageName: 'prod',
         throttlingRateLimit: 100,
@@ -533,44 +594,45 @@ def handler(event, context):
       },
     });
 
-    // Create HTTP_PROXY integration to NLB (which points to Bedrock VPC endpoint)
-    // This requires VPC Link for private integration
+    // Create HTTP_PROXY integration directly to ALB (no NLB needed!)
+    // The --integration-target parameter specifies the ALB ARN for direct routing
     const bedrockProxyIntegration = new apigateway.Integration({
       type: apigateway.IntegrationType.HTTP_PROXY,
-      integrationHttpMethod: 'POST',
-      uri: `https://bedrock-agent-runtime.${cdk.Stack.of(this).region}.amazonaws.com/`,
+      integrationHttpMethod: 'ANY',
+      uri: `http://${alb.loadBalancerDnsName}/{proxy}`,
       options: {
         connectionType: apigateway.ConnectionType.VPC_LINK,
         vpcLink: vpcLink,
         requestParameters: {
-          // Rewrite Host header to Bedrock service endpoint
-          'integration.request.header.Host': `'bedrock-agent-runtime.${cdk.Stack.of(this).region}.amazonaws.com'`,
           'integration.request.path.proxy': 'method.request.path.proxy',
         },
       },
     });
+
+    // Access the underlying CfnIntegration to set the integration target (ALB ARN)
+    // This is required for VPC Link v2 direct ALB integration
+    // Note: We'll use CfnMethod to set this properly
 
     // Add proxy resource for HTTP_PROXY
     const httpProxyResource = httpProxyApi.root.addProxy({
       anyMethod: false,
     });
 
-    // Add POST method for invoking the runtime
-    const httpProxyMethod = httpProxyResource.addMethod('POST', bedrockProxyIntegration, {
+    // Add ANY method for all HTTP verbs
+    const httpProxyMethod = httpProxyResource.addMethod('ANY', bedrockProxyIntegration, {
       requestParameters: {
         'method.request.path.proxy': true,
-        'method.request.header.Authorization': false,
-        'method.request.header.X-Amz-Date': false,
-        'method.request.header.X-Amz-Security-Token': false,
       },
-      authorizationType: apigateway.AuthorizationType.IAM, // Require IAM auth
+      authorizationType: apigateway.AuthorizationType.NONE,
     });
 
-    // Enable streaming for HTTP_PROXY integration
+    // Enable streaming and set ALB as integration target
     const cfnHttpProxyMethod = httpProxyMethod.node.defaultChild as apigateway.CfnMethod;
     if (cfnHttpProxyMethod) {
       cfnHttpProxyMethod.addPropertyOverride('Integration.ResponseTransferMode', 'STREAM');
       cfnHttpProxyMethod.addPropertyOverride('Integration.TimeoutInMillis', 900000); // 15 minutes
+      // Set the ALB ARN as the integration target for VPC Link v2
+      cfnHttpProxyMethod.addPropertyOverride('Integration.IntegrationTarget', alb.loadBalancerArn);
     }
 
     // ============================================
@@ -597,7 +659,7 @@ def handler(event, context):
     // HTTP_PROXY-based API Gateway outputs
     new cdk.CfnOutput(this, 'HttpProxyApiUrl', {
       value: httpProxyApi.url,
-      description: 'REST API with HTTP_PROXY directly to Bedrock AgentCore (via NLB/VPC Link)',
+      description: 'REST API with direct private ALB integration via VPC Link v2 (November 2025 feature)',
       exportName: 'AgentCoreHttpProxyApiUrl',
     });
 
@@ -606,14 +668,19 @@ def handler(event, context):
       description: 'REST API Gateway ID (HTTP_PROXY)',
     });
 
-    new cdk.CfnOutput(this, 'NlbDnsName', {
-      value: nlb.loadBalancerDnsName,
-      description: 'Network Load Balancer DNS Name (private, points to Bedrock VPC endpoint)',
+    new cdk.CfnOutput(this, 'AlbDnsName', {
+      value: alb.loadBalancerDnsName,
+      description: 'Private Application Load Balancer DNS Name',
+    });
+
+    new cdk.CfnOutput(this, 'AlbArn', {
+      value: alb.loadBalancerArn,
+      description: 'ALB ARN (used as integration target in VPC Link v2)',
     });
 
     new cdk.CfnOutput(this, 'VpcLinkId', {
-      value: vpcLink.vpcLinkId,
-      description: 'VPC Link ID connecting API Gateway to NLB',
+      value: cfnVpcLink.ref,
+      description: 'VPC Link v2 ID for direct ALB integration',
     });
 
     new cdk.CfnOutput(this, 'BedrockVpcEndpointId', {
@@ -630,15 +697,15 @@ def handler(event, context):
         `3. Stream response: curl --no-buffer -X POST ${restApi.url}invoke/stream -H "Content-Type: application/json" -d '{"message":"Tell me a story"}'`,
         `4. Runtime info: curl ${restApi.url}runtime/info`,
         '',
-        '=== HTTP_PROXY Integration (Direct to Bedrock via NLB) ===',
-        `Note: This endpoint requires AWS SigV4 signing (IAM authentication)`,
-        `The NLB forwards directly to Bedrock AgentCore VPC endpoint`,
-        `Use AWS CLI or SDK with proper credentials to invoke`,
+        '=== HTTP_PROXY Integration (Direct ALB via VPC Link v2) ===',
+        `Direct ALB integration - no NLB required (November 2025 feature)`,
+        `ALB handles Host header rewriting at listener rule level`,
+        `curl -X POST ${httpProxyApi.url}your-path`,
         '',
         'Both integrations have ResponseTransferMode: STREAM enabled',
         'Note: Use --no-buffer with curl to see streaming in real-time',
       ].join('\n'),
-      description: 'API Gateway usage examples (Lambda and HTTP_PROXY)',
+      description: 'API Gateway usage examples (Lambda and HTTP_PROXY with direct ALB)',
     });
 
     // ============================================
