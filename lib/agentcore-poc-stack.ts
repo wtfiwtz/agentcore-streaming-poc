@@ -4,6 +4,9 @@ import * as agentcore from '@aws-cdk/aws-bedrock-agentcore-alpha';
 import * as bedrock from '@aws-cdk/aws-bedrock-alpha';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as ecr from 'aws-cdk-lib/aws-ecr';
+import * as ecs from 'aws-cdk-lib/aws-ecs';
+import * as ecsPatterns from 'aws-cdk-lib/aws-ecs-patterns';
+import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as lambdaNodejs from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as iam from 'aws-cdk-lib/aws-iam';
@@ -360,16 +363,228 @@ export class AgentcorePocStack extends cdk.Stack {
     // Grant API Gateway permission to invoke Lambda
     agentInvokerLambda.grantInvoke(new iam.ServicePrincipal('apigateway.amazonaws.com'));
 
-    // Output API Gateway URL
+    // ============================================
+    // 12. Create ECS Fargate Service with ALB (HTTP_PROXY Alternative)
+    // ============================================
+    
+    // Create ECR repository for the Fargate service
+    const fargateAppRepository = new ecr.Repository(this, 'FargateAppRepository', {
+      repositoryName: 'agentcore-fargate-app',
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      autoDeleteImages: true,
+      imageScanOnPush: true,
+    });
+
+    // Create ECS Cluster
+    const ecsCluster = new ecs.Cluster(this, 'AgentCoreCluster', {
+      clusterName: 'agentcore-cluster',
+      vpc,
+      containerInsights: true,
+    });
+
+    // Create security group for ALB
+    const albSecurityGroup = new ec2.SecurityGroup(this, 'AlbSecurityGroup', {
+      vpc,
+      description: 'Security group for Application Load Balancer',
+      allowAllOutbound: true,
+    });
+
+    // Allow HTTP traffic from anywhere to ALB
+    albSecurityGroup.addIngressRule(
+      ec2.Peer.anyIpv4(),
+      ec2.Port.tcp(80),
+      'Allow HTTP from anywhere'
+    );
+
+    // Create security group for Fargate service
+    const fargateSecurityGroup = new ec2.SecurityGroup(this, 'FargateSecurityGroup', {
+      vpc,
+      description: 'Security group for Fargate service',
+      allowAllOutbound: true,
+    });
+
+    // Allow traffic from ALB to Fargate
+    fargateSecurityGroup.addIngressRule(
+      albSecurityGroup,
+      ec2.Port.tcp(8080),
+      'Allow traffic from ALB'
+    );
+
+    // Allow Fargate to access AgentCore Runtime
+    runtimeSecurityGroup.addIngressRule(
+      fargateSecurityGroup,
+      ec2.Port.tcp(443),
+      'Allow Fargate to access AgentCore Runtime'
+    );
+
+    // Create task definition
+    const fargateTaskDefinition = new ecs.FargateTaskDefinition(this, 'FargateTaskDef', {
+      memoryLimitMiB: 1024,
+      cpu: 512,
+      family: 'agentcore-fargate-task',
+    });
+
+    // Grant Bedrock permissions to task role
+    fargateTaskDefinition.taskRole.addManagedPolicy(
+      iam.ManagedPolicy.fromAwsManagedPolicyName('AmazonBedrockFullAccess')
+    );
+
+    // Add container to task definition
+    const fargateContainer = fargateTaskDefinition.addContainer('AgentCoreApp', {
+      containerName: 'agentcore-app',
+      image: ecs.ContainerImage.fromEcrRepository(fargateAppRepository, 'latest'),
+      logging: ecs.LogDrivers.awsLogs({
+        streamPrefix: 'agentcore-fargate',
+        logRetention: logs.RetentionDays.ONE_WEEK,
+      }),
+      environment: {
+        RUNTIME_ID: runtime.agentRuntimeId,
+        RUNTIME_ENDPOINT_NAME: 'DEFAULT',
+        AWS_REGION: cdk.Stack.of(this).region,
+        PORT: '8080',
+      },
+      portMappings: [
+        {
+          containerPort: 8080,
+          protocol: ecs.Protocol.TCP,
+        },
+      ],
+      healthCheck: {
+        command: ['CMD-SHELL', 'curl -f http://localhost:8080/health || exit 1'],
+        interval: cdk.Duration.seconds(30),
+        timeout: cdk.Duration.seconds(5),
+        retries: 3,
+        startPeriod: cdk.Duration.seconds(60),
+      },
+    });
+
+    // Create Application Load Balancer
+    const alb = new elbv2.ApplicationLoadBalancer(this, 'AgentCoreAlb', {
+      vpc,
+      internetFacing: true,
+      loadBalancerName: 'agentcore-alb',
+      vpcSubnets: { subnetType: ec2.SubnetType.PUBLIC },
+      securityGroup: albSecurityGroup,
+    });
+
+    // Create target group
+    const targetGroup = new elbv2.ApplicationTargetGroup(this, 'FargateTargetGroup', {
+      vpc,
+      port: 8080,
+      protocol: elbv2.ApplicationProtocol.HTTP,
+      targetType: elbv2.TargetType.IP,
+      healthCheck: {
+        path: '/health',
+        interval: cdk.Duration.seconds(30),
+        timeout: cdk.Duration.seconds(5),
+        healthyThresholdCount: 2,
+        unhealthyThresholdCount: 3,
+      },
+      deregistrationDelay: cdk.Duration.seconds(30),
+    });
+
+    // Add listener to ALB
+    const listener = alb.addListener('HttpListener', {
+      port: 80,
+      protocol: elbv2.ApplicationProtocol.HTTP,
+      defaultTargetGroups: [targetGroup],
+    });
+
+    // Create Fargate Service
+    const fargateService = new ecs.FargateService(this, 'FargateService', {
+      cluster: ecsCluster,
+      taskDefinition: fargateTaskDefinition,
+      serviceName: 'agentcore-fargate-service',
+      desiredCount: 1, // Start with 1, increase for production
+      vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+      securityGroups: [fargateSecurityGroup],
+      assignPublicIp: false,
+      healthCheckGracePeriod: cdk.Duration.seconds(60),
+    });
+
+    // Attach Fargate service to target group
+    fargateService.attachToApplicationTargetGroup(targetGroup);
+
+    // Note: For HTTP_PROXY integration with ALB, we have two options:
+    // 1. Use VPC Link with NLB -> ALB (private)
+    // 2. Use public ALB with HTTP integration (simpler for POC)
+    // We'll use option 2 for simplicity (ALB is internet-facing)
+
+    // ============================================
+    // 13. Create Second REST API with HTTP_PROXY Integration
+    // ============================================
+    
+    const httpProxyApi = new apigateway.RestApi(this, 'AgentCoreHttpProxyApi', {
+      restApiName: 'agentcore-http-proxy-api',
+      description: 'REST API Gateway with HTTP_PROXY streaming to ALB/ECS',
+      deployOptions: {
+        stageName: 'prod',
+        throttlingRateLimit: 100,
+        throttlingBurstLimit: 200,
+        loggingLevel: apigateway.MethodLoggingLevel.INFO,
+        dataTraceEnabled: true,
+        metricsEnabled: true,
+      },
+      defaultCorsPreflightOptions: {
+        allowOrigins: apigateway.Cors.ALL_ORIGINS,
+        allowMethods: apigateway.Cors.ALL_METHODS,
+        allowHeaders: [
+          'Content-Type',
+          'Authorization',
+          'X-Amz-Date',
+          'X-Api-Key',
+          'X-Amz-Security-Token',
+        ],
+        maxAge: cdk.Duration.days(1),
+      },
+    });
+
+    // Create HTTP_PROXY integration to ALB (internet-facing)
+    const httpProxyIntegration = new apigateway.Integration({
+      type: apigateway.IntegrationType.HTTP_PROXY,
+      integrationHttpMethod: 'ANY',
+      uri: `http://${alb.loadBalancerDnsName}/{proxy}`,
+      options: {
+        connectionType: apigateway.ConnectionType.INTERNET,
+        requestParameters: {
+          'integration.request.path.proxy': 'method.request.path.proxy',
+        },
+      },
+    });
+
+    // Add proxy resource for HTTP_PROXY
+    const httpProxyResource = httpProxyApi.root.addProxy({
+      anyMethod: false,
+    });
+
+    // Add ANY method with HTTP_PROXY integration
+    const httpProxyMethod = httpProxyResource.addMethod('ANY', httpProxyIntegration, {
+      requestParameters: {
+        'method.request.path.proxy': true,
+      },
+    });
+
+    // Enable streaming for HTTP_PROXY integration
+    const cfnHttpProxyMethod = httpProxyMethod.node.defaultChild as apigateway.CfnMethod;
+    if (cfnHttpProxyMethod) {
+      cfnHttpProxyMethod.addPropertyOverride('Integration.ResponseTransferMode', 'STREAM');
+      cfnHttpProxyMethod.addPropertyOverride('Integration.TimeoutInMillis', 900000); // 15 minutes
+    }
+
+    // ============================================
+    // 14. Outputs for Both Implementations
+    // ============================================
+
+    // Lambda-based API Gateway outputs
     new cdk.CfnOutput(this, 'ApiGatewayUrl', {
       value: restApi.url,
-      description: 'REST API Gateway endpoint URL (with streaming support)',
+      description: 'REST API Gateway endpoint URL (Lambda integration with streaming)',
       exportName: 'AgentCoreApiUrl',
     });
 
     new cdk.CfnOutput(this, 'ApiGatewayId', {
       value: restApi.restApiId,
-      description: 'REST API Gateway ID',
+      description: 'REST API Gateway ID (Lambda)',
     });
 
     new cdk.CfnOutput(this, 'LambdaFunctionUrl', {
@@ -377,23 +592,60 @@ export class AgentcorePocStack extends cdk.Stack {
       description: 'Lambda Function URL (direct access with streaming)',
     });
 
-    // Example curl commands
+    // HTTP_PROXY-based API Gateway outputs
+    new cdk.CfnOutput(this, 'HttpProxyApiUrl', {
+      value: httpProxyApi.url,
+      description: 'REST API Gateway with HTTP_PROXY integration (ALB/ECS with streaming)',
+      exportName: 'AgentCoreHttpProxyApiUrl',
+    });
+
+    new cdk.CfnOutput(this, 'HttpProxyApiId', {
+      value: httpProxyApi.restApiId,
+      description: 'REST API Gateway ID (HTTP_PROXY)',
+    });
+
+    new cdk.CfnOutput(this, 'AlbDnsName', {
+      value: alb.loadBalancerDnsName,
+      description: 'Application Load Balancer DNS Name (direct access)',
+    });
+
+    new cdk.CfnOutput(this, 'FargateRepositoryUri', {
+      value: fargateAppRepository.repositoryUri,
+      description: 'ECR Repository URI for Fargate application',
+    });
+
+    new cdk.CfnOutput(this, 'EcsClusterName', {
+      value: ecsCluster.clusterName,
+      description: 'ECS Cluster name',
+    });
+
+    new cdk.CfnOutput(this, 'FargateServiceName', {
+      value: fargateService.serviceName,
+      description: 'Fargate Service name',
+    });
+
+    // Example curl commands for Lambda integration
     new cdk.CfnOutput(this, 'ApiUsageExamples', {
       value: [
-        'Test the API with streaming:',
+        '=== Lambda Integration (AWS_PROXY) ===',
         `1. Health check: curl ${restApi.url}health`,
         `2. Invoke agent: curl -X POST ${restApi.url}invoke -H "Content-Type: application/json" -d '{"message":"Hello!"}'`,
         `3. Stream response: curl --no-buffer -X POST ${restApi.url}invoke/stream -H "Content-Type: application/json" -d '{"message":"Tell me a story"}'`,
         `4. Runtime info: curl ${restApi.url}runtime/info`,
         '',
-        'Streaming enabled - responses use Server-Sent Events (SSE)',
+        '=== HTTP_PROXY Integration (ALB/ECS) ===',
+        `1. Health check: curl ${httpProxyApi.url}health`,
+        `2. Invoke agent: curl -X POST ${httpProxyApi.url}invoke -H "Content-Type: application/json" -d '{"message":"Hello!"}'`,
+        `3. Stream response: curl --no-buffer -X POST ${httpProxyApi.url}invoke/stream -H "Content-Type: application/json" -d '{"message":"Tell me a story"}'`,
+        '',
+        'Both integrations have ResponseTransferMode: STREAM enabled',
         'Note: Use --no-buffer with curl to see streaming in real-time',
       ].join('\n'),
-      description: 'REST API Gateway usage examples with streaming',
+      description: 'API Gateway usage examples (both Lambda and HTTP_PROXY)',
     });
 
     // ============================================
-    // 12. VPC and Networking Outputs
+    // 15. VPC and Networking Outputs
     // ============================================
     new cdk.CfnOutput(this, 'VpcId', {
       value: vpc.vpcId,

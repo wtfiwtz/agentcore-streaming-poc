@@ -1,97 +1,156 @@
-# Bedrock AgentCore POC - TypeScript Agent
+# Bedrock AgentCore POC - TypeScript Agent with Dual API Gateway Integration
 
-This project demonstrates how to build and deploy a TypeScript-based agent using AWS Bedrock AgentCore with AWS CDK.
+This project demonstrates AWS Bedrock AgentCore with **two parallel API Gateway implementations** for response streaming:
+
+1. **Lambda Integration (AWS_PROXY)** - Serverless, auto-scaling
+2. **HTTP_PROXY Integration (ALB + ECS Fargate)** - Always-on, consistent latency
+
+Both implementations support **API Gateway response streaming** ([November 2024 feature](https://aws.amazon.com/blogs/compute/building-responsive-apis-with-amazon-api-gateway-response-streaming/)) with `ResponseTransferMode: STREAM`.
 
 ## Architecture Overview
 
-This POC includes:
+```
+┌─────────────────────────────────────────────────────────────┐
+│                         Client                               │
+└─────────────────────┬───────────────────┬───────────────────┘
+                      │                   │
+        ┌─────────────▼──────┐   ┌────────▼─────────┐
+        │  Lambda API        │   │ HTTP_PROXY API   │
+        │  (AWS_PROXY)       │   │ (to ALB/ECS)     │
+        └─────────┬──────────┘   └────────┬─────────┘
+                  │                       │
+     ┌────────────▼────────┐  ┌──────────▼──────────┐
+     │ Lambda Function     │  │ Application         │
+     │ (VPC, Streaming)    │  │ Load Balancer       │
+     └────────────┬────────┘  └──────────┬──────────┘
+                  │                       │
+                  │            ┌──────────▼──────────┐
+                  │            │ ECS Fargate         │
+                  │            │ Express.js          │
+                  │            └──────────┬──────────┘
+                  │                       │
+                  └───────────┬───────────┘
+                              │
+                    ┌─────────▼──────────┐
+                    │ AgentCore Runtime  │
+                    │ (VPC)              │
+                    │ - Memory           │
+                    │ - Code Interpreter │
+                    │ - Browser Tool     │
+                    └────────────────────┘
+```
 
-1. **TypeScript Agent Runtime** - A containerized Express.js application that processes agent requests
-2. **ECR Repository** - Stores the Docker image for the agent runtime
-3. **AgentCore Memory** - Long-term memory storage with multiple strategies (summarization, semantic, user preferences)
-4. **Code Interpreter** - Tool for executing Python code snippets
-5. **Browser Tool** - Tool for web interactions
-6. **Gateway** - For external tool integrations
+### Key Components
+
+1. **AgentCore Runtime** - TypeScript-based agent in private VPC
+2. **Lambda Integration** - Serverless HTTP API with streaming
+3. **HTTP_PROXY Integration** - ALB + ECS Fargate with streaming
+4. **AgentCore Memory** - Long-term conversation storage
+5. **Code Interpreter** - Python code execution tool
+6. **Browser Tool** - Web interaction capabilities
+7. **VPC Setup** - Private networking with VPC endpoints
 
 ## Project Structure
 
 ```
 agentcore-poc/
-├── agent-runtime/          # TypeScript agent application
-│   ├── index.ts           # Main agent logic
+├── agent-runtime/          # AgentCore runtime (Docker)
+│   ├── index.ts           # Agent application
 │   ├── Dockerfile         # Container configuration
-│   ├── package.json       # Node.js dependencies
-│   └── tsconfig.json      # TypeScript configuration
+│   └── package.json       # Dependencies
+├── lambda/agent-invoker/   # Lambda function code
+│   ├── index.ts           # Express.js handler
+│   └── package.json       # Dependencies
+├── fargate/               # ECS Fargate application
+│   ├── src/index.ts      # Express.js server
+│   ├── Dockerfile        # Multi-stage build
+│   └── package.json      # Dependencies
 ├── lib/
 │   └── agentcore-poc-stack.ts  # CDK infrastructure
-├── bin/
-│   └── agentcore-poc.ts   # CDK app entry point
-└── README.md              # This file
+├── deploy-fargate.sh      # Build & deploy Fargate
+├── test-both-implementations.sh  # Test both APIs
+└── docs/
+    ├── PARALLEL_IMPLEMENTATION.md    # Comparison guide
+    ├── HTTP_PROXY_ALTERNATIVE.md     # HTTP_PROXY details
+    ├── STREAMING_IMPLEMENTATION.md   # Streaming config
+    └── IMPLEMENTATION_SUMMARY.md     # Quick summary
 ```
 
-## Prerequisites
+## Quick Start
+
+### Prerequisites
 
 - AWS Account with appropriate permissions
 - AWS CLI configured
-- Node.js 18+ and npm
+- Node.js 20+ and npm
 - Docker installed and running
 - CDK CLI: `npm install -g aws-cdk`
 
-## Deployment Steps
-
-### Step 1: Install Dependencies
+### Deployment
 
 ```bash
+# 1. Install dependencies
 npm install
-```
 
-### Step 2: Bootstrap CDK (if not already done)
-
-```bash
+# 2. Bootstrap CDK (if first time)
 cdk bootstrap
-```
 
-### Step 3: Deploy the CDK Stack
-
-This creates the ECR repository, Memory, Code Interpreter, Browser, and Gateway resources:
-
-```bash
+# 3. Deploy infrastructure (Lambda + HTTP_PROXY + AgentCore)
 cdk deploy
+
+# 4. Build and deploy Fargate application
+./deploy-fargate.sh
+
+# 5. Test both implementations
+./test-both-implementations.sh
 ```
 
-Note the outputs, especially the `AgentRepositoryUri`.
-
-### Step 4: Build and Push the Agent Docker Image
-
-After deployment, build and push your agent image to ECR:
+### Quick Test
 
 ```bash
-# Get the repository URI from the CDK outputs
-REPOSITORY_URI=$(aws cloudformation describe-stacks \
+# Get API URLs from stack outputs
+LAMBDA_API=$(aws cloudformation describe-stacks \
   --stack-name AgentcorePocStack \
-  --query "Stacks[0].Outputs[?OutputKey=='AgentRepositoryUri'].OutputValue" \
+  --query 'Stacks[0].Outputs[?OutputKey==`ApiGatewayUrl`].OutputValue' \
   --output text)
 
-# Login to ECR
-aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin $REPOSITORY_URI
+HTTP_PROXY_API=$(aws cloudformation describe-stacks \
+  --stack-name AgentcorePocStack \
+  --query 'Stacks[0].Outputs[?OutputKey==`HttpProxyApiUrl`].OutputValue' \
+  --output text)
 
-# Build the Docker image
-cd agent-runtime
-docker build -t typescript-agent-runtime .
+# Test Lambda integration (with streaming)
+curl --no-buffer -X POST ${LAMBDA_API}invoke/stream \
+  -H "Content-Type: application/json" \
+  -d '{"message":"Tell me a story"}'
 
-# Tag and push the image
-docker tag typescript-agent-runtime:latest $REPOSITORY_URI:latest
-docker push $REPOSITORY_URI:latest
+# Test HTTP_PROXY integration (with streaming)
+curl --no-buffer -X POST ${HTTP_PROXY_API}invoke/stream \
+  -H "Content-Type: application/json" \
+  -d '{"message":"Tell me a story"}'
 ```
 
-### Step 5: Update the Stack
+## Implementation Comparison
 
-After pushing the image, update the stack to deploy the runtime:
+| Feature | Lambda (AWS_PROXY) | HTTP_PROXY (ALB+ECS) |
+|---------|-------------------|----------------------|
+| **Cold Start** | Yes (~100-1000ms) | No (always warm) |
+| **Latency** | Variable | Consistent (~20-50ms) |
+| **Scaling** | Automatic (instant) | Manual (ECS) |
+| **Cost (Low Traffic)** | Lower (~$5-20/mo) | Higher (~$50/mo fixed) |
+| **Cost (High Traffic)** | Higher (~$250+/mo) | Lower (flat rate) |
+| **Best For** | Dev, POC, bursty | Production, sustained |
+| **Streaming** | ✅ Supported | ✅ Supported |
 
-```bash
-cd ..
-cdk deploy
-```
+**Both implementations support the same streaming configuration:**
+- `ResponseTransferMode: STREAM`
+- Server-Sent Events (SSE)
+- Up to 15-minute timeouts
+- Response sizes >10MB
+
+## Available Endpoints
+
+### Both Integrations Support
 
 ### Step 6: Test Your Agent
 

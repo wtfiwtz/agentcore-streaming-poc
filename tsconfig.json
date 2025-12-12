@@ -29,6 +29,8 @@
     "node_modules",
     "cdk.out",
     "agent-runtime",
+    "fargate",
+    "lambda",
     "examples"
   ]
 }

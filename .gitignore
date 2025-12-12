@@ -15,6 +15,14 @@ build/
 agent-runtime/node_modules/
 agent-runtime/dist/
 
+# Fargate application
+fargate/node_modules/
+fargate/dist/
+
+# Lambda functions
+lambda/agent-invoker/node_modules/
+lambda/agent-invoker/dist/
+
 # Examples
 examples/node_modules/
 examples/dist/
