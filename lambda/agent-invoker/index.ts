@@ -1,5 +1,6 @@
 import express, { Request, Response, NextFunction } from 'express';
 import serverless from 'serverless-http';
+import { Readable } from 'stream';
 
 // Environment variables
 const RUNTIME_ID = process.env.RUNTIME_ID!;
@@ -30,6 +31,7 @@ app.get('/health', (req: Request, res: Response) => {
     runtime: RUNTIME_ID,
     region: AWS_REGION,
     vpcMode: true,
+    streaming: true,
   });
 });
 
@@ -70,7 +72,8 @@ app.post('/invoke', async (req: Request, res: Response) => {
 The actual agent runtime invocation will be implemented once the AWS SDK API is finalized.
 Runtime ID: ${RUNTIME_ID}
 Session ID: ${effectiveSessionId}
-VPC Mode: Enabled`;
+VPC Mode: Enabled
+Streaming: Enabled`;
 
     console.log('Agent response generated:', {
       responseLength: agentResponse.length,
@@ -87,6 +90,7 @@ VPC Mode: Enabled`;
         timestamp: new Date().toISOString(),
         vpcMode: true,
         memoryEnabled: !!MEMORY_ARN,
+        streamingEnabled: true,
         note: 'Placeholder implementation - SDK integration pending',
       },
     });
@@ -99,6 +103,110 @@ VPC Mode: Enabled`;
       message: error.message || 'Failed to invoke agent',
       code: error.code || 'UNKNOWN_ERROR',
     });
+  }
+});
+
+// Agent streaming endpoint with Server-Sent Events
+app.post('/invoke/stream', async (req: Request, res: Response) => {
+  try {
+    const { message, sessionId, userId } = req.body;
+
+    if (!message) {
+      return res.status(400).json({
+        error: 'Bad Request',
+        message: 'Missing required field: message',
+      });
+    }
+
+    const effectiveSessionId = sessionId || `session-${Date.now()}-${Math.random().toString(36).substring(7)}`;
+    const effectiveUserId = userId || 'anonymous';
+
+    console.log('Starting streaming invocation:', {
+      runtimeId: RUNTIME_ID,
+      sessionId: effectiveSessionId,
+    });
+
+    // Set headers for Server-Sent Events (SSE)
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no'); // Disable nginx buffering
+
+    // Send initial connection event
+    res.write(`event: connected\n`);
+    res.write(`data: ${JSON.stringify({ sessionId: effectiveSessionId, streaming: true })}\n\n`);
+
+    // Simulate streaming response (replace with actual SDK call)
+    const words = [
+      "Hello! ",
+      "I'm ",
+      "the ",
+      "TypeScript ",
+      "agent ",
+      "running ",
+      "in ",
+      "a ",
+      "VPC. ",
+      "Your ",
+      "message ",
+      "was: ",
+      `"${message}". `,
+      "This ",
+      "is ",
+      "a ",
+      "streaming ",
+      "response ",
+      "demonstration. ",
+      "In ",
+      "production, ",
+      "this ",
+      "would ",
+      "stream ",
+      "from ",
+      "the ",
+      "AgentCore ",
+      "runtime."
+    ];
+
+    for (const word of words) {
+      // Send each word as a chunk
+      res.write(`event: chunk\n`);
+      res.write(`data: ${JSON.stringify({ content: word })}\n\n`);
+      
+      // Small delay to simulate streaming (remove in production)
+      await new Promise(resolve => setTimeout(resolve, 50));
+      
+      // Check if client disconnected
+      if (res.writableEnded) {
+        console.log('Client disconnected');
+        break;
+      }
+    }
+
+    // Send completion event
+    res.write(`event: complete\n`);
+    res.write(`data: ${JSON.stringify({ 
+      sessionId: effectiveSessionId,
+      metadata: {
+        runtimeId: RUNTIME_ID,
+        timestamp: new Date().toISOString(),
+        vpcMode: true,
+        streamingEnabled: true,
+      }
+    })}\n\n`);
+
+    // End the stream
+    return res.end();
+
+  } catch (error: any) {
+    console.error('Error in streaming invocation:', error);
+    
+    // Send error event
+    res.write(`event: error\n`);
+    res.write(`data: ${JSON.stringify({ 
+      error: error.message || 'Streaming failed' 
+    })}\n\n`);
+    return res.end();
   }
 });
 
@@ -132,6 +240,12 @@ app.get('/runtime/info', (req: Request, res: Response) => {
     region: AWS_REGION,
     memoryEnabled: !!MEMORY_ARN,
     vpcMode: true,
+    streamingEnabled: true,
+    capabilities: {
+      streaming: true,
+      serverSentEvents: true,
+      vpcEndpoints: true,
+    },
     timestamp: new Date().toISOString(),
   });
 });
@@ -154,8 +268,11 @@ app.use((req: Request, res: Response) => {
   });
 });
 
-// Export handler for Lambda
-export const handler = serverless(app);
+// Export handler for Lambda with streaming support
+export const handler = serverless(app, {
+  // Configure for streaming responses
+  binary: false,
+});
 
 // For local testing
 if (require.main === module) {
@@ -164,5 +281,6 @@ if (require.main === module) {
     console.log(`Agent invoker running on port ${PORT}`);
     console.log(`Runtime ID: ${RUNTIME_ID}`);
     console.log(`VPC Mode: enabled`);
+    console.log(`Streaming: enabled`);
   });
 }

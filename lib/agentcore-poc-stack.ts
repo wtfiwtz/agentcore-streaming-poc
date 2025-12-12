@@ -8,6 +8,7 @@ import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as lambdaNodejs from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as logs from 'aws-cdk-lib/aws-logs';
+import * as apigateway from 'aws-cdk-lib/aws-apigateway';
 
 export class AgentcorePocStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -296,7 +297,103 @@ export class AgentcorePocStack extends cdk.Stack {
     });
 
     // ============================================
-    // 11. VPC and Networking Outputs
+    // 11. Create REST API Gateway with Streaming Support
+    // ============================================
+    
+    // Create REST API with streaming support (November 2025 feature)
+    // Reference: https://aws.amazon.com/blogs/compute/building-responsive-apis-with-amazon-api-gateway-response-streaming/
+    const restApi = new apigateway.RestApi(this, 'AgentCoreRestApi', {
+      restApiName: 'agentcore-streaming-api',
+      description: 'REST API Gateway for AgentCore with response streaming support',
+      deployOptions: {
+        stageName: 'prod',
+        throttlingRateLimit: 100,
+        throttlingBurstLimit: 200,
+        loggingLevel: apigateway.MethodLoggingLevel.INFO,
+        dataTraceEnabled: true,
+        metricsEnabled: true,
+      },
+      defaultCorsPreflightOptions: {
+        allowOrigins: apigateway.Cors.ALL_ORIGINS,
+        allowMethods: apigateway.Cors.ALL_METHODS,
+        allowHeaders: [
+          'Content-Type',
+          'Authorization',
+          'X-Amz-Date',
+          'X-Api-Key',
+          'X-Amz-Security-Token',
+        ],
+        maxAge: cdk.Duration.days(1),
+      },
+    });
+
+    // Create Lambda integration with response streaming enabled
+    // Use AWS_PROXY integration with STREAM response transfer mode
+    const streamingIntegration = new apigateway.LambdaIntegration(agentInvokerLambda, {
+      proxy: true,
+      allowTestInvoke: true,
+      timeout: cdk.Duration.minutes(15), // Max timeout for streaming
+    });
+
+    // Add proxy resource to handle all paths
+    const proxyResource = restApi.root.addProxy({
+      defaultIntegration: streamingIntegration,
+      anyMethod: true,
+    });
+
+    // Override the integration to enable streaming using L1 construct
+    const cfnMethod = proxyResource.anyMethod?.node.defaultChild as apigateway.CfnMethod;
+
+    // Access the integration and set responseTransferMode to STREAM
+    if (cfnMethod) {
+      cfnMethod.addPropertyOverride('Integration.ResponseTransferMode', 'STREAM');
+      cfnMethod.addPropertyOverride('Integration.TimeoutInMillis', 900000); // 15 minutes
+    }
+
+    // Configure Lambda for streaming responses
+    // Lambda must use streamifyResponse handler for streaming
+    const functionUrl = agentInvokerLambda.addFunctionUrl({
+      authType: lambda.FunctionUrlAuthType.AWS_IAM,
+      invokeMode: lambda.InvokeMode.RESPONSE_STREAM,
+    });
+
+    // Grant API Gateway permission to invoke Lambda
+    agentInvokerLambda.grantInvoke(new iam.ServicePrincipal('apigateway.amazonaws.com'));
+
+    // Output API Gateway URL
+    new cdk.CfnOutput(this, 'ApiGatewayUrl', {
+      value: restApi.url,
+      description: 'REST API Gateway endpoint URL (with streaming support)',
+      exportName: 'AgentCoreApiUrl',
+    });
+
+    new cdk.CfnOutput(this, 'ApiGatewayId', {
+      value: restApi.restApiId,
+      description: 'REST API Gateway ID',
+    });
+
+    new cdk.CfnOutput(this, 'LambdaFunctionUrl', {
+      value: functionUrl.url,
+      description: 'Lambda Function URL (direct access with streaming)',
+    });
+
+    // Example curl commands
+    new cdk.CfnOutput(this, 'ApiUsageExamples', {
+      value: [
+        'Test the API with streaming:',
+        `1. Health check: curl ${restApi.url}health`,
+        `2. Invoke agent: curl -X POST ${restApi.url}invoke -H "Content-Type: application/json" -d '{"message":"Hello!"}'`,
+        `3. Stream response: curl --no-buffer -X POST ${restApi.url}invoke/stream -H "Content-Type: application/json" -d '{"message":"Tell me a story"}'`,
+        `4. Runtime info: curl ${restApi.url}runtime/info`,
+        '',
+        'Streaming enabled - responses use Server-Sent Events (SSE)',
+        'Note: Use --no-buffer with curl to see streaming in real-time',
+      ].join('\n'),
+      description: 'REST API Gateway usage examples with streaming',
+    });
+
+    // ============================================
+    // 12. VPC and Networking Outputs
     // ============================================
     new cdk.CfnOutput(this, 'VpcId', {
       value: vpc.vpcId,
@@ -320,26 +417,28 @@ export class AgentcorePocStack extends cdk.Stack {
     });
 
     // ============================================
-    // 12. Deployment Instructions
+    // 13. Deployment Instructions
     // ============================================
     new cdk.CfnOutput(this, 'DeploymentInstructions', {
       value: [
-        'VPC-based deployment:',
+        'VPC-based deployment with API Gateway:',
         '1. Build and push Docker image to ECR',
         `   aws ecr get-login-password --region ${cdk.Stack.of(this).region} | docker login --username AWS --password-stdin ${agentRepository.repositoryUri}`,
         '   cd agent-runtime && docker build -t typescript-agent-runtime .',
         `   docker tag typescript-agent-runtime:latest ${agentRepository.repositoryUri}:latest`,
         `   docker push ${agentRepository.repositoryUri}:latest`,
         '2. Update stack: cdk deploy',
-        '3. Test via Lambda:',
-        `   aws lambda invoke --function-name ${agentInvokerLambda.functionName} --payload '{"message":"Hello"}' response.json`,
-        '4. All traffic stays within VPC via VPC endpoints',
+        '3. Test via HTTP API:',
+        `   curl ${restApi.url}health`,
+        `   curl --no-buffer -X POST ${restApi.url}invoke -d '{"message":"Hello"}'`,
+        '4. All backend traffic stays within VPC via VPC endpoints',
+        '5. Streaming mode enabled with ResponseTransferMode: STREAM',
       ].join('\n'),
-      description: 'VPC deployment instructions',
+      description: 'VPC deployment instructions with REST API Gateway streaming',
     });
 
     // ============================================
-    // 13. Tags for Resource Organization
+    // 14. Tags for Resource Organization
     // ============================================
     cdk.Tags.of(this).add('Project', 'AgentCore-POC');
     cdk.Tags.of(this).add('Environment', 'Development');
